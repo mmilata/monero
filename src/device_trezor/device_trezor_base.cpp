@@ -479,8 +479,29 @@ namespace trezor {
       CHECK_AND_ASSERT_THROW_MES(msg, "Empty message");
       MDEBUG("on_passphrase_request");
 
-      m_seen_passphrase_entry_message = true;
       bool on_device = false;
+      boost::optional<epee::wipeable_string> passphrase = get_passphrase(on_device);
+
+      messages::common::PassphraseAck m;
+      m.set_on_device(on_device);
+      if (!on_device) {
+        if (passphrase) {
+          m.set_allocated_passphrase(new std::string(passphrase->data(), passphrase->size()));
+        }
+      }
+
+      const epee::scope_guard data_cleaner([&]() {
+        if (m.has_passphrase())
+          memwipe(&(*m.mutable_passphrase())[0], m.mutable_passphrase()->size());
+      });
+
+      resp = call_raw(&m);
+    }
+
+    boost::optional<epee::wipeable_string> device_trezor_base::get_passphrase(bool & on_device)
+    {
+      m_seen_passphrase_entry_message = true;
+      on_device = false;
       if (m_features){
         for (auto it = m_features->capabilities().begin(); it != m_features->capabilities().end(); it++) {
           if (*it == messages::management::Features::Capability_PassphraseEntry){
@@ -501,21 +522,7 @@ namespace trezor {
       } else {
         TREZOR_CALLBACK_GET(passphrase, on_passphrase_request, on_device);
       }
-
-      messages::common::PassphraseAck m;
-      m.set_on_device(on_device);
-      if (!on_device) {
-        if (passphrase) {
-          m.set_allocated_passphrase(new std::string(passphrase->data(), passphrase->size()));
-        }
-      }
-
-      const epee::scope_guard data_cleaner([&]() {
-        if (m.has_passphrase())
-          memwipe(&(*m.mutable_passphrase())[0], m.mutable_passphrase()->size());
-      });
-
-      resp = call_raw(&m);
+      return passphrase;
     }
 
 #ifdef WITH_TREZOR_DEBUGGING

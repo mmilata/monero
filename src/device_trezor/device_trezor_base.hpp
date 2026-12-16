@@ -122,6 +122,7 @@ namespace trezor {
       void test_ping();
       virtual void device_state_initialize_unsafe();
       void ensure_derivation_path() noexcept;
+      boost::optional<epee::wipeable_string> get_passphrase(bool & on_device);
 
       // Communication methods
 
