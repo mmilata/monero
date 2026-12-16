@@ -417,6 +417,14 @@ struct WalletListener
     }
 
     /**
+     * @brief called by device when it needs to pair with the host: the user rewrites the code
+     * shown on the device, e.g. Trezor Safe 7. Return none to cancel the pairing.
+     */
+    virtual optional<std::string> onDevicePairingCodeRequest() {
+        return optional<std::string>();
+    }
+
+    /**
      * @brief Signalizes device operation progress
      */
     virtual void onDeviceProgress(const DeviceProgress & event) { (void)event; };

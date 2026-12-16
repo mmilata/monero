@@ -5934,6 +5934,14 @@ boost::optional<epee::wipeable_string> simple_wallet::on_device_passphrase_reque
   return pwd_container->password();
 }
 //----------------------------------------------------------------------------------------------------
+boost::optional<epee::wipeable_string> simple_wallet::on_device_pairing_code_request()
+{
+  std::string code = input_line(tr("Enter the pairing code shown on the device"));
+  if (std::cin.eof())
+    return boost::none;
+  return epee::wipeable_string(code);
+}
+//----------------------------------------------------------------------------------------------------
 void simple_wallet::on_refresh_finished(uint64_t start_height, uint64_t fetched_blocks, bool is_init, bool received_money)
 {
   const uint64_t rfbh = m_wallet->get_refresh_from_block_height();
