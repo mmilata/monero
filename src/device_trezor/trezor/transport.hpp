@@ -36,6 +36,7 @@
 #include <boost/array.hpp>
 #include <boost/utility/string_ref.hpp>
 
+#include <chrono>
 #include <typeinfo>
 #include <type_traits>
 #include "net/http_client.h"
@@ -160,6 +161,23 @@ namespace trezor {
 
     virtual void write_chunk(const void * buff, size_t size) { };
     virtual size_t read_chunk(void * buff, size_t size) { return 0; };
+
+    /**
+     * Reads a chunk, waiting at most `timeout`. Returns 0 if the timeout expired.
+     * Needed by the Trezor Host Protocol for retransmissions.
+     */
+    virtual size_t read_chunk_timeout(void * buff, size_t size, std::chrono::milliseconds timeout) {
+      throw exc::CommunicationException("Transport does not support read timeouts");
+    }
+
+    /**
+     * Protocol encoding the messages into chunks, null if the transport does not use chunks.
+     */
+    virtual std::shared_ptr<Protocol> get_protocol() const { return nullptr; }
+    virtual void set_protocol(std::shared_ptr<Protocol> proto) {
+      throw exc::CommunicationException("Transport does not support changing the protocol");
+    }
+
     virtual std::ostream& dump(std::ostream& o) const { return o << "Transport<>"; }
   protected:
     long m_open_counter;
@@ -229,6 +247,9 @@ namespace trezor {
 
     void write_chunk(const void * buff, size_t size) override;
     size_t read_chunk(void * buff, size_t size) override;
+    size_t read_chunk_timeout(void * buff, size_t size, std::chrono::milliseconds timeout) override;
+    std::shared_ptr<Protocol> get_protocol() const override { return m_proto; }
+    void set_protocol(std::shared_ptr<Protocol> proto) override { m_proto = std::move(proto); }
 
     std::ostream& dump(std::ostream& o) const override;
 
@@ -277,6 +298,9 @@ namespace trezor {
 
     void write_chunk(const void * buff, size_t size) override;
     size_t read_chunk(void * buff, size_t size) override;
+    size_t read_chunk_timeout(void * buff, size_t size, std::chrono::milliseconds timeout) override;
+    std::shared_ptr<Protocol> get_protocol() const override { return m_proto; }
+    void set_protocol(std::shared_ptr<Protocol> proto) override { m_proto = std::move(proto); }
 
     std::ostream& dump(std::ostream& o) const override;
 
