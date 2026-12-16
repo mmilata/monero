@@ -52,6 +52,7 @@ namespace trezor {
     void input_button(bool button);
     void input_swipe(messages::debug::DebugLinkDecision_DebugSwipeDirection direction);
     void press_yes() { input_button(true); }
+    uint32_t pairing_code(uint16_t thp_channel_id);
     void press_no() { input_button(false); }
     void stop();
 
