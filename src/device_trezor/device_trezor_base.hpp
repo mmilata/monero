@@ -62,6 +62,10 @@ namespace trezor {
 #ifdef WITH_DEVICE_TREZOR
   class device_trezor_base;
 
+#ifdef WITH_TREZOR_THP
+    class ProtocolThp;
+#endif
+
 #ifdef WITH_TREZOR_DEBUGGING
     class trezor_debug_callback : public hw::i_device_callback {
     public:
@@ -72,6 +76,7 @@ namespace trezor {
       boost::optional<epee::wipeable_string> on_pin_request() override;
       boost::optional<epee::wipeable_string> on_passphrase_request(bool & on_device) override;
       void on_passphrase_state_request(const std::string &state);
+      boost::optional<epee::wipeable_string> on_thp_pairing_code_request(uint16_t channel_id);
       void on_disconnect();
     protected:
       std::shared_ptr<DebugLink> m_debug_link;
@@ -104,6 +109,16 @@ namespace trezor {
       bool m_reply_with_empty_passphrase;
       bool m_always_use_empty_passphrase;
       bool m_seen_passphrase_entry_message;
+
+#ifdef WITH_TREZOR_THP
+      // Set if the device uses the Trezor Host Protocol
+      std::shared_ptr<ProtocolThp> m_thp;
+      void thp_connect();
+      void thp_pair_code_entry();
+      void thp_request_credential();
+      void thp_initialize_session();
+#endif
+      void thp_reset_session();
 
 #ifdef WITH_TREZOR_DEBUGGING
       std::shared_ptr<trezor_debug_callback> m_debug_callback;
