@@ -350,6 +350,7 @@ namespace cryptonote
     virtual void on_device_button_request(uint64_t code);
     virtual boost::optional<epee::wipeable_string> on_device_pin_request();
     virtual boost::optional<epee::wipeable_string> on_device_passphrase_request(bool & on_device);
+    virtual boost::optional<epee::wipeable_string> on_device_pairing_code_request();
     //----------------------------------------------------------
 
     friend class refresh_progress_reporter_t;

@@ -711,6 +711,25 @@ namespace trezor{
     return static_cast<size_t>(len);
   }
 
+  size_t UdpTransport::read_chunk_timeout(void * buff, size_t size, std::chrono::milliseconds timeout){
+    require_socket();
+    if (size < 64){
+      throw std::invalid_argument("Buffer too small");
+    }
+
+    boost::system::error_code ec;
+    const ssize_t len = receive(buff, size, &ec, true, timeout);
+    if (ec == boost::asio::error::operation_aborted) {
+      return 0;
+    } else if (ec) {
+      throw exc::CommunicationException(std::string("Comm error: ") + ec.message());
+    }
+    if (len != 64) {
+      throw exc::CommunicationException("Invalid chunk size");
+    }
+    return static_cast<size_t>(len);
+  }
+
   ssize_t UdpTransport::receive(void * buff, size_t size, boost::system::error_code * error_code, bool no_throw, const boost::asio::steady_timer::duration timeout){
     boost::system::error_code ec;
     boost::asio::mutable_buffer buffer = boost::asio::buffer(buff, size);
@@ -1154,6 +1173,31 @@ namespace trezor{
 
     int transferred = 0;
     int r = libusb_interrupt_transfer(m_usb_device_handle, endpoint, (unsigned char*)buff, (int)size, &transferred, 0);
+    if (r != 0){
+      if (r == LIBUSB_ERROR_NO_DEVICE){
+        throw exc::NotConnectedException("Trezor was disconnected");
+      }
+      throw exc::CommunicationException(std::string("Unable to read from Trezor: ") + libusb_error_name(r));
+    }
+    if (transferred != (int)size){
+      throw exc::CommunicationException("Could not read the chunk");
+    }
+
+    return transferred;
+  };
+
+  size_t WebUsbTransport::read_chunk_timeout(void * buff, size_t size, std::chrono::milliseconds timeout) {
+    require_connected();
+    unsigned char endpoint = get_endpoint();
+    endpoint = (endpoint & ~LIBUSB_ENDPOINT_DIR_MASK) | LIBUSB_ENDPOINT_IN;
+
+    // libusb treats zero as no timeout.
+    const auto timeout_ms = static_cast<unsigned int>(std::max<std::chrono::milliseconds::rep>(1, timeout.count()));
+    int transferred = 0;
+    int r = libusb_interrupt_transfer(m_usb_device_handle, endpoint, (unsigned char*)buff, (int)size, &transferred, timeout_ms);
+    if (r == LIBUSB_ERROR_TIMEOUT && transferred == 0){
+      return 0;
+    }
     if (r != 0){
       if (r == LIBUSB_ERROR_NO_DEVICE){
         throw exc::NotConnectedException("Trezor was disconnected");

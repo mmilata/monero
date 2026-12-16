@@ -83,6 +83,8 @@ namespace hw {
         virtual void on_button_pressed() {}
         virtual boost::optional<epee::wipeable_string> on_pin_request() { return boost::none; }
         virtual boost::optional<epee::wipeable_string> on_passphrase_request(bool & on_device) { on_device = true; return boost::none; }
+        // Pairing code displayed by a Trezor using the Trezor Host Protocol, e.g. Trezor Safe 7
+        virtual boost::optional<epee::wipeable_string> on_pairing_code_request() { return boost::none; }
         virtual void on_progress(const device_progress& event) {}
         virtual ~i_device_callback() = default;
     };

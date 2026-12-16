@@ -77,6 +77,24 @@ namespace trezor{
     call(decision, boost::none, true);
   }
 
+  uint32_t DebugLink::pairing_code(uint16_t thp_channel_id){
+    messages::debug::DebugLinkGetPairingInfo req;
+    const char channel_id[] = {char(thp_channel_id >> 8), char(thp_channel_id & 0xff)};
+    req.set_channel_id(std::string(channel_id, sizeof(channel_id)));
+    m_transport->write(req);
+    // The device may send other messages before the response.
+    while (true) {
+      std::shared_ptr<google::protobuf::Message> msg_resp;
+      hw::trezor::messages::MessageType msg_resp_type;
+      m_transport->read(msg_resp, &msg_resp_type);
+      if (msg_resp_type == messages::MessageType_DebugLinkPairingInfo) {
+        return message_ptr_retype<messages::debug::DebugLinkPairingInfo>(msg_resp)->code_entry_code();
+      } else if (msg_resp_type == messages::MessageType_Failure) {
+        throw_failure_exception(dynamic_cast<messages::common::Failure*>(msg_resp.get()));
+      }
+    }
+  }
+
   void DebugLink::stop(){
     messages::debug::DebugLinkStop msg;
     call(msg, boost::none, true);

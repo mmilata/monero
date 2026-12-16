@@ -35,6 +35,12 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/regex.hpp>
 
+#ifdef WITH_TREZOR_THP
+#include <boost/asio/ip/host_name.hpp>
+#include "trezor/protocol_thp.hpp"
+#include "trezor/messages/messages-thp.pb.h"
+#endif
+
 namespace hw {
 namespace trezor {
 
@@ -147,6 +153,10 @@ namespace trezor {
 #ifdef WITH_TREZOR_DEBUGGING
         setup_debug();
 #endif
+
+#ifdef WITH_TREZOR_THP
+        thp_connect();
+#endif
         return true;
 
       } catch(std::exception const& e){
@@ -162,6 +172,10 @@ namespace trezor {
       m_seen_passphrase_entry_message = false;
       m_reply_with_empty_passphrase = false;
       m_always_use_empty_passphrase = false;
+
+#ifdef WITH_TREZOR_THP
+      m_thp = nullptr;
+#endif
 
       if (m_transport){
         try {
@@ -376,6 +390,12 @@ namespace trezor {
     void device_trezor_base::device_state_initialize_unsafe()
     {
       require_connected();
+#ifdef WITH_TREZOR_THP
+      if (m_thp){
+        thp_initialize_session();
+        return;
+      }
+#endif
       auto initMsg = std::make_shared<messages::management::Initialize>();
       const epee::scope_guard data_cleaner([&]() {
         if (initMsg->has_session_id())
@@ -479,8 +499,29 @@ namespace trezor {
       CHECK_AND_ASSERT_THROW_MES(msg, "Empty message");
       MDEBUG("on_passphrase_request");
 
-      m_seen_passphrase_entry_message = true;
       bool on_device = false;
+      boost::optional<epee::wipeable_string> passphrase = get_passphrase(on_device);
+
+      messages::common::PassphraseAck m;
+      m.set_on_device(on_device);
+      if (!on_device) {
+        if (passphrase) {
+          m.set_allocated_passphrase(new std::string(passphrase->data(), passphrase->size()));
+        }
+      }
+
+      const epee::scope_guard data_cleaner([&]() {
+        if (m.has_passphrase())
+          memwipe(&(*m.mutable_passphrase())[0], m.mutable_passphrase()->size());
+      });
+
+      resp = call_raw(&m);
+    }
+
+    boost::optional<epee::wipeable_string> device_trezor_base::get_passphrase(bool & on_device)
+    {
+      m_seen_passphrase_entry_message = true;
+      on_device = false;
       if (m_features){
         for (auto it = m_features->capabilities().begin(); it != m_features->capabilities().end(); it++) {
           if (*it == messages::management::Features::Capability_PassphraseEntry){
@@ -501,22 +542,195 @@ namespace trezor {
       } else {
         TREZOR_CALLBACK_GET(passphrase, on_passphrase_request, on_device);
       }
+      return passphrase;
+    }
 
-      messages::common::PassphraseAck m;
-      m.set_on_device(on_device);
-      if (!on_device) {
-        if (passphrase) {
-          m.set_allocated_passphrase(new std::string(passphrase->data(), passphrase->size()));
-        }
+    void device_trezor_base::thp_reset_session()
+    {
+#ifdef WITH_TREZOR_THP
+      if (m_thp){
+        m_thp->set_session_id(0);
+      }
+#endif
+    }
+
+#ifdef WITH_TREZOR_THP
+    void device_trezor_base::thp_connect()
+    {
+      if (!m_transport->get_protocol()){
+        MDEBUG("Transport does not support the Trezor Host Protocol");
+        return;
+      }
+      if (!thp_probe(*m_transport)){
+        return;
       }
 
-      const epee::scope_guard data_cleaner([&]() {
-        if (m.has_passphrase())
-          memwipe(&(*m.mutable_passphrase())[0], m.mutable_passphrase()->size());
+      MDEBUG("Opening a Trezor Host Protocol channel");
+      auto credentials = thp_load_credentials(thp_credentials_path());
+      const epee::scope_guard credentials_cleaner([&]() { thp_wipe_credentials(credentials); });
+      m_thp = std::make_shared<ProtocolThp>(*m_transport, credentials);
+      m_transport->set_protocol(m_thp);
+
+      try {
+        if (m_thp->channel().needs_pairing()){
+          MINFO("Pairing with the Trezor");
+          thp_pair_code_entry();
+          thp_request_credential();
+        }
+
+        // The user may need to confirm the connection on the device.
+        auto end_response = this->client_exchange<messages::thp::ThpEndResponse>(
+            std::make_shared<messages::thp::ThpEndRequest>());
+        (void)end_response;
+        m_thp->channel().end_pairing();
+      } catch (const rust::Error & e) {
+        throw exc::CommunicationException(std::string("Trezor Host Protocol: ") + e.what());
+      }
+    }
+
+    void device_trezor_base::thp_pair_code_entry()
+    {
+      trezor_thp::Channel & channel = m_thp->channel();
+
+      messages::thp::ThpDeviceProperties device_properties;
+      const auto properties = channel.device_properties();
+      CHECK_AND_ASSERT_THROW_MES(device_properties.ParseFromArray(properties.data(), properties.size()),
+                                 "Invalid Trezor device properties");
+      const auto & methods = device_properties.pairing_methods();
+      if (std::find(methods.begin(), methods.end(), messages::thp::ThpPairingMethod::CodeEntry) == methods.end()){
+        throw exc::TrezorException("Trezor does not support pairing using a code");
+      }
+
+      auto pairing_request = std::make_shared<messages::thp::ThpPairingRequest>();
+      pairing_request->set_host_name(boost::asio::ip::host_name());
+      pairing_request->set_app_name("Monero");
+      this->client_exchange<messages::thp::ThpPairingRequestApproved>(pairing_request);
+
+      auto select_method = std::make_shared<messages::thp::ThpSelectMethod>();
+      select_method->set_selected_pairing_method(messages::thp::ThpPairingMethod::CodeEntry);
+      auto commitment = this->client_exchange<messages::thp::ThpCodeEntryCommitment>(select_method);
+
+      const auto & commitment_bytes = commitment->commitment();
+      auto code_entry = trezor_thp::CodeEntry::create(
+          channel.handshake_hash(),
+          rust::Slice<const uint8_t>(reinterpret_cast<const uint8_t *>(commitment_bytes.data()), commitment_bytes.size()));
+      auto challenge = std::make_shared<messages::thp::ThpCodeEntryChallenge>();
+      const auto challenge_bytes = code_entry->challenge();
+      challenge->set_challenge(std::string(challenge_bytes.begin(), challenge_bytes.end()));
+      auto cpace_trezor = this->client_exchange<messages::thp::ThpCodeEntryCpaceTrezor>(challenge);
+      const auto & cpace_trezor_public_key = cpace_trezor->cpace_trezor_public_key();
+      code_entry->set_cpace_trezor_public_key(rust::Slice<const uint8_t>(
+          reinterpret_cast<const uint8_t *>(cpace_trezor_public_key.data()), cpace_trezor_public_key.size()));
+
+      // The Trezor now displays the code.
+      uint32_t code = 0;
+      for (int attempt = 0; ; attempt++){
+        boost::optional<epee::wipeable_string> code_str;
+#ifdef WITH_TREZOR_DEBUGGING
+        if (m_debug_callback){
+          code_str = m_debug_callback->on_thp_pairing_code_request(channel.channel_id());
+        }
+#endif
+        if (!code_str && m_callback){
+          code_str = m_callback->on_pairing_code_request();
+        }
+        if (!code_str){
+          // Ends the pairing on the device.
+          messages::management::Cancel cancel;
+          write_raw(&cancel);
+          read_raw();
+          throw exc::proto::CancelledException("Pairing cancelled");
+        }
+        if (trezor_thp::parse_code(rust::Str(code_str->data(), code_str->size()), code)){
+          break;
+        }
+        if (attempt >= 2){
+          throw exc::TrezorException("Invalid pairing code, the code has 6 digits");
+        }
+        MERROR("Invalid pairing code, the code has 6 digits");
+      }
+
+      const trezor_thp::CpaceHostTag tag = code_entry->cpace_host_tag(code);
+      auto host_tag = std::make_shared<messages::thp::ThpCodeEntryCpaceHostTag>();
+      host_tag->set_cpace_host_public_key(std::string(tag.cpace_host_public_key.begin(), tag.cpace_host_public_key.end()));
+      host_tag->set_tag(std::string(tag.tag.begin(), tag.tag.end()));
+      auto secret = this->client_exchange<messages::thp::ThpCodeEntrySecret>(host_tag);
+      const auto & secret_bytes = secret->secret();
+      code_entry->verify_secret(rust::Slice<const uint8_t>(
+          reinterpret_cast<const uint8_t *>(secret_bytes.data()), secret_bytes.size()));
+      MINFO("Paired with the Trezor");
+    }
+
+    void device_trezor_base::thp_request_credential()
+    {
+      // A credential for the key used in the handshake allows connecting without pairing.
+      const std::array<uint8_t, 32> host_static_pubkey = m_thp->channel().host_static_pubkey();
+      auto request = std::make_shared<messages::thp::ThpCredentialRequest>();
+      request->set_host_static_public_key(std::string(host_static_pubkey.begin(), host_static_pubkey.end()));
+      auto response = this->client_exchange<messages::thp::ThpCredentialResponse>(request);
+      CHECK_AND_ASSERT_THROW_MES(response->trezor_static_public_key().size() == 32, "Invalid Trezor static public key");
+
+      ThpCredential credential;
+      std::copy(response->trezor_static_public_key().begin(), response->trezor_static_public_key().end(),
+                credential.trezor_static_pubkey.begin());
+      credential.host_static_privkey = m_thp->channel().host_static_privkey();
+      const std::string & credential_bytes = response->credential();
+      credential.credential.reserve(credential_bytes.size());
+      for (char byte : credential_bytes) {
+        credential.credential.push_back(static_cast<uint8_t>(byte));
+      }
+      const epee::scope_guard credential_cleaner([&]() {
+        memwipe(credential.host_static_privkey.data(), credential.host_static_privkey.size());
       });
 
-      resp = call_raw(&m);
+      // Failing to store the credential only means that the host has to pair again next time.
+      try {
+        const std::string path = thp_credentials_path();
+        auto credentials = thp_load_credentials(path);
+        const epee::scope_guard credentials_cleaner([&]() { thp_wipe_credentials(credentials); });
+        credentials.push_back(credential);
+        thp_save_credentials(path, credentials);
+        MINFO("Trezor pairing credential stored in " << path);
+      } catch (const std::exception & e) {
+        MERROR("Could not store the Trezor pairing credential: " << e.what());
+      }
     }
+
+    void device_trezor_base::thp_initialize_session()
+    {
+      m_features = this->client_exchange<messages::management::Features>(
+          std::make_shared<messages::management::GetFeatures>());
+      if (m_thp->session_id() != 0 || !m_features->initialized()){
+        return;
+      }
+
+      // Session with the seed, the passphrase has to be provided when it is created.
+      auto request = std::make_shared<messages::thp::ThpCreateNewSession>();
+      if (m_features->passphrase_protection()){
+        bool on_device = false;
+        boost::optional<epee::wipeable_string> passphrase = get_passphrase(on_device);
+        if (on_device){
+          request->set_on_device(true);
+        } else if (passphrase){
+          request->set_passphrase(std::string(passphrase->data(), passphrase->size()));
+        }
+      }
+      const epee::scope_guard data_cleaner([&]() {
+        if (request->has_passphrase())
+          memwipe(&(*request->mutable_passphrase())[0], request->mutable_passphrase()->size());
+      });
+
+      const uint8_t session_id = m_thp->new_session_id();
+      MDEBUG("Creating THP session " << int(session_id));
+      m_thp->set_session_id(session_id);
+      try {
+        this->client_exchange<messages::common::Success>(request);
+      } catch (...) {
+        m_thp->set_session_id(0);
+        throw;
+      }
+    }
+#endif
 
 #ifdef WITH_TREZOR_DEBUGGING
     void device_trezor_base::wipe_device()
@@ -524,11 +738,26 @@ namespace trezor {
       auto msg = std::make_shared<messages::management::WipeDevice>();
       auto ret = client_exchange<messages::common::Success>(msg);
       (void)ret;
+#ifdef WITH_TREZOR_THP
+      if (m_thp){
+        // The device closes all channels after wiping, open a new one, which requires pairing.
+        m_thp = nullptr;
+        m_transport->set_protocol(std::make_shared<ProtocolV1>());
+        thp_connect();
+      }
+#endif
       init_device();
     }
 
     void device_trezor_base::init_device()
     {
+#ifdef WITH_TREZOR_THP
+      if (m_thp){
+        // Initialize is not used by the Trezor Host Protocol.
+        m_features = client_exchange<messages::management::Features>(std::make_shared<messages::management::GetFeatures>());
+        return;
+      }
+#endif
       auto msg = std::make_shared<messages::management::Initialize>();
       m_features = client_exchange<messages::management::Features>(msg);
     }
@@ -570,6 +799,12 @@ namespace trezor {
     boost::optional<epee::wipeable_string> trezor_debug_callback::on_passphrase_request(bool & on_device) {
       on_device = true;
       return boost::none;
+    }
+
+    boost::optional<epee::wipeable_string> trezor_debug_callback::on_thp_pairing_code_request(uint16_t channel_id) {
+      if (!m_debug_link) return boost::none;
+      const std::string code = std::to_string(m_debug_link->pairing_code(channel_id));
+      return epee::wipeable_string(std::string(6 - std::min<size_t>(6, code.size()), '0') + code);
     }
 
     void trezor_debug_callback::on_passphrase_state_request(const std::string &state) {
